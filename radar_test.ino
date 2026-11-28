@@ -511,9 +511,9 @@ void radarUartTask(void* pv) {
 }
 
 // ============================================================
-// ADC CONTINUOUS HANDLE & CALLBACK
+// ADC CONTINUOUS HANDLE & CALLBACK (CDM324 Doppler Radar)
 // ============================================================
-adc_continuous_handle_t adc_handle = nullptr;
+adc_continuous_handle_t cdm324_adc_handle = nullptr;
 adc_continuous_evt_cbs_t adc_cbs = {
   .on_conv_done = [](adc_continuous_handle_t handle, const adc_continuous_evt_data_t *edata, void *user_data) -> bool {
     // Data ready - signal FFT task
@@ -540,7 +540,7 @@ void fftTask(void* pv) {
     // Wait for ADC conversion done semaphore
     if(xSemaphoreTake(fftDataReady, pdMS_TO_TICKS(100)) == pdTRUE) {
       // Read raw ADC data (interleaved: CH3, CH2, CH4, CH3, CH2, CH4...)
-      esp_err_t ret = adc_continuous_read(adc_handle, raw_bytes, sizeof(raw_bytes), &bytes_read, 0);
+      esp_err_t ret = adc_continuous_read(cdm324_adc_handle, raw_bytes, sizeof(raw_bytes), &bytes_read, 0);
       if(ret == ESP_OK && bytes_read >= FFT_SIZE * 3 * sizeof(int16_t)) {
         // Extract CDM324 channel (pattern 0 = CH3=GPIO4) from interleaved data
         for(int i=0;i<FFT_SIZE;i++) {
@@ -836,7 +836,7 @@ void setup() {
     .conv_frame_size = ADC_DMA_BUF_LEN * sizeof(int16_t),
     .flags = { .flush_pool = 1 }
   };
-  ESP_ERROR_CHECK(adc_continuous_new_handle(&adc_handle_cfg, &adc_handle));
+  ESP_ERROR_CHECK(adc_continuous_new_handle(&adc_handle_cfg, &cdm324_adc_handle));
 
   // 3 patterns: CDM324 (CH3), Battery (CH2=GPIO3), Solar (CH4=GPIO5)
   adc_digi_pattern_config_t adc_patterns[3] = {
@@ -852,9 +852,9 @@ void setup() {
     .conv_mode = ADC_CONV_SINGLE_UNIT_1,
     .format = ADC_DIGI_OUTPUT_FORMAT_TYPE1
   };
-  ESP_ERROR_CHECK(adc_continuous_config(adc_handle, &adc_config));
-  ESP_ERROR_CHECK(adc_continuous_register_event_callbacks(adc_handle, &adc_cbs, nullptr));
-  ESP_ERROR_CHECK(adc_continuous_start(adc_handle));
+  ESP_ERROR_CHECK(adc_continuous_config(cdm324_adc_handle, &adc_config));
+  ESP_ERROR_CHECK(adc_continuous_register_event_callbacks(cdm324_adc_handle, &adc_cbs, nullptr));
+  ESP_ERROR_CHECK(adc_continuous_start(cdm324_adc_handle));
 
   // ADC Calibration (ESP-IDF 5.x API) - store globally for battery/solar reading
   adc_cali_curve_fitting_config_t cali_config = {
