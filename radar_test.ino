@@ -29,6 +29,10 @@
 #include <SPI.h>
 #include <SD.h>
 #include <driver/i2s.h>
+#include <driver/adc.h>
+#include <esp_adc/adc_continuous.h>
+#include <esp_adc/adc_cali.h>
+#include <esp_adc/adc_cali_scheme.h>
 #include <arduinoFFT.h>
 
 // ============================================================
@@ -40,12 +44,14 @@
 #define RADAR_TX        7
 #define RADAR_BAUD      115200
 
-// CDM324 Doppler ADC (I2S)
-#define CDM324_ADC_CH   ADC1_CHANNEL_3  // GPIO4
-#define I2S_SAMPLE_RATE 16384           // 16.384 kHz
-#define FFT_SIZE        256
-#define I2S_DMA_BUF_COUNT 4
-#define I2S_DMA_BUF_LEN   FFT_SIZE
+// CDM324 Doppler ADC (ADC Continuous Mode)
+#define CDM324_ADC_CH   ADC_CHANNEL_3   // GPIO4 = ADC1_CH3
+#define ADC_UNIT        ADC_UNIT_1
+#define ADC_ATTEN       ADC_ATTEN_DB_12  // 0-3.3V range
+#define ADC_SAMPLE_RATE 16384            // 16.384 kHz
+#define FFT_SIZE        128              // Reduced for no-PSRAM (was 256)
+#define ADC_DMA_BUF_COUNT 2              // Reduced for no-PSRAM (was 4)
+#define ADC_DMA_BUF_LEN   FFT_SIZE
 
 // MicroSD SPI
 #define SD_CS           10
@@ -75,6 +81,25 @@ const float VEL_SCALE          = SPEED_OF_LIGHT / (2.0f * RADAR_FREQ * sin(INCID
 // Discharge Computation
 const float ALPHA_COEFF = 0.80f;  // Surface-to-mean velocity coefficient
 const float BETA_COEFF  = 1.00f;  // Footprint factor (float-run calibrated)
+
+// Battery/Solar Monitoring (ADC1_CH2 = GPIO3, ADC1_CH4 = GPIO5)
+// GPIO1/2 are USB CDC - CANNOT use for ADC
+// Voltage divider for battery (max 8.4V 2S LiFePO4): R1=100k, R2=47k → 8.4V * 47/(100+47) = 2.68V < 3.3V
+#define BATT_ADC_CH     ADC_CHANNEL_2   // GPIO3
+#define SOLAR_ADC_CH    ADC_CHANNEL_4   // GPIO5
+const float BATT_DIVIDER_RATIO = (100.0f + 47.0f) / 47.0f;  // 3.128
+const float SOLAR_DIVIDER_RATIO = (100.0f + 47.0f) / 47.0f; // 3.128 (same divider)
+
+// Spectrum Validity Thresholds
+const float MIN_PEAK_MAG_DB = -60.0f;  // Minimum peak magnitude for valid spectrum
+const float MIN_PEAK_FREQ_HZ = 10.0f;   // Ignore near-DC
+const float MAX_PEAK_FREQ_HZ = 4000.0f; // Nyquist/2
+
+// Hybrid Logging Intervals
+const uint32_t LOG_INTERVAL_BASE_MS = 1000;    // 1 Hz normal
+const uint32_t LOG_INTERVAL_FAST_MS  = 200;    // 5 Hz during events
+const float LEVEL_CHANGE_THRESHOLD_MM = 50.0;  // mm/s rate of change
+const float VEL_CHANGE_THRESHOLD_MS  = 0.15;   // m/s rate of change
 
 // Cross-section survey points (elevation mm, offset mm from left bank)
 struct XSPoint { float elev_mm; float offset_mm; };
@@ -134,11 +159,26 @@ uint32_t frameCount = 0, badFrameCount = 0;
 // FFT / ADC
 float fftInput[FFT_SIZE] = {0};
 float fftOutput[FFT_SIZE] = {0};
-ArduinoFFT<float> FFT = ArduinoFFT<float>(fftInput, fftOutput, FFT_SIZE, I2S_SAMPLE_RATE);
+ArduinoFFT<float> FFT = ArduinoFFT<float>(fftInput, fftOutput, FFT_SIZE, ADC_SAMPLE_RATE);
 TaskHandle_t fftTaskHandle = nullptr;
 SemaphoreHandle_t fftDataReady = nullptr;
 float peakFrequency = 0.0f;
 float peakMagnitude = 0.0f;
+
+// Spectrum Validity Tracking (Obj 3b)
+uint32_t fftTotalFrames = 0;
+uint32_t fftValidFrames = 0;
+
+// Battery/Solar Monitoring (Obj 3c)
+float batteryVoltage = 0.0f;
+float solarVoltage = 0.0f;
+adc_cali_handle_t adc_cali_handle = nullptr;
+
+// Hybrid Logging State
+uint32_t currentLogInterval = LOG_INTERVAL_BASE_MS;
+float lastLevel = 0.0f;
+float lastVel = 0.0f;
+uint32_t lastRateCheckMs = 0;
 
 // SD Card
 bool sdReady = false;
@@ -471,50 +511,79 @@ void radarUartTask(void* pv) {
 }
 
 // ============================================================
-// FFT TASK (Core 1)
+// ADC CONTINUOUS HANDLE & CALLBACK
+// ============================================================
+adc_continuous_handle_t adc_handle = nullptr;
+adc_continuous_evt_cbs_t adc_cbs = {
+  .on_conv_done = [](adc_continuous_handle_t handle, const adc_continuous_evt_data_t *edata, void *user_data) -> bool {
+    // Data ready - signal FFT task
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+    xSemaphoreGiveFromISR(fftDataReady, &xHigherPriorityTaskWoken);
+    return xHigherPriorityTaskWoken == pdTRUE;
+  }
+};
+
+// ============================================================
+// FFT TASK (Core 1) - Uses ADC Continuous Mode
 // ============================================================
 
 void fftTask(void* pv) {
   int16_t samples[FFT_SIZE];
-  size_t bytesRead;
   float window[FFT_SIZE];
   for(int i=0;i<FFT_SIZE;i++) window[i] = 0.5f * (1 - cos(2*PI*i/(FFT_SIZE-1))); // Hann window
 
+  // 3 channels × FFT_SIZE samples × 2 bytes = 3 * 128 * 2 = 768 bytes
+  uint8_t raw_bytes[FFT_SIZE * 3 * sizeof(int16_t)];
+  uint32_t bytes_read = 0;
+
   for(;;) {
-    // Read I2S DMA buffer
-    esp_err_t ret = i2s_read(I2S_NUM_0, (void*)samples, sizeof(samples), &bytesRead, portMAX_DELAY);
-    if(ret == ESP_OK && bytesRead == sizeof(samples)) {
-      // Apply window and convert to float
-      for(int i=0;i<FFT_SIZE;i++) {
-        fftInput[i] = samples[i] * window[i] / 32768.0f; // Normalize to [-1,1]
+    // Wait for ADC conversion done semaphore
+    if(xSemaphoreTake(fftDataReady, pdMS_TO_TICKS(100)) == pdTRUE) {
+      // Read raw ADC data (interleaved: CH3, CH2, CH4, CH3, CH2, CH4...)
+      esp_err_t ret = adc_continuous_read(adc_handle, raw_bytes, sizeof(raw_bytes), &bytes_read, 0);
+      if(ret == ESP_OK && bytes_read >= FFT_SIZE * 3 * sizeof(int16_t)) {
+        // Extract CDM324 channel (pattern 0 = CH3=GPIO4) from interleaved data
+        for(int i=0;i<FFT_SIZE;i++) {
+          // Each frame has 3 samples (one per channel), each 2 bytes
+          int offset = i * 3 * sizeof(int16_t);  // offset to start of frame i
+          int16_t raw = *reinterpret_cast<int16_t*>(&raw_bytes[offset]);  // First channel = CDM324
+          samples[i] = raw - 2048;
+          fftInput[i] = samples[i] * window[i] / 2048.0f;
+        }
+
+        // Compute FFT
+        FFT.windowing(FFT_WIN_TYP_HANN, FFT_FORWARD);
+        FFT.compute(FFT_FORWARD);
+        FFT.complexToMagnitude();
+
+        // Find peak (ignore DC and low freq noise)
+        float maxMag = 0;
+        int maxBin = 0;
+
+        // Spectrum Validity Tracking (Obj 3b)
+        fftTotalFrames++;
+        bool spectrumValid = false;
+        float freqRes = (float)ADC_SAMPLE_RATE / FFT_SIZE; // ~64 Hz/bin
+        int startBin = 2; // Skip DC and first bin
+        int endBin = FFT_SIZE / 2;
+
+        for(int i=startBin;i<endBin;i++) {
+          if(fftOutput[i] > maxMag) { maxMag = fftOutput[i]; maxBin = i; }
+        }
+
+        peakFrequency = maxBin * freqRes;
+        peakMagnitude = 20.0f * log10f(maxMag + 1e-10f);
+
+        // Check spectrum validity
+        spectrumValid = (peakMagnitude > MIN_PEAK_MAG_DB) &&
+                        (peakFrequency > MIN_PEAK_FREQ_HZ) &&
+                        (peakFrequency < MAX_PEAK_FREQ_HZ);
+        if(spectrumValid) fftValidFrames++;
+
+        // Physics-based velocity: vs = c * fc / (2 * f0 * sinθ)
+        currentVelocity = peakFrequency * VEL_SCALE;
       }
-
-      // Compute FFT
-      FFT.windowing(FFT_WIN_TYP_HANN, FFT_FORWARD);
-      FFT.compute(FFT_FORWARD);
-      FFT.complexToMagnitude();
-
-      // Find peak (ignore DC and low freq noise)
-      float maxMag = 0;
-      int maxBin = 0;
-      float freqRes = (float)I2S_SAMPLE_RATE / FFT_SIZE; // ~64 Hz/bin
-      int startBin = 2; // Skip DC and first bin
-      int endBin = FFT_SIZE / 2;
-
-      for(int i=startBin;i<endBin;i++) {
-        if(fftOutput[i] > maxMag) { maxMag = fftOutput[i]; maxBin = i; }
-      }
-
-      peakFrequency = maxBin * freqRes;
-      peakMagnitude = 20.0f * log10f(maxMag + 1e-10f);
-
-      // Physics-based velocity: vs = c * fc / (2 * f0 * sinθ)
-      currentVelocity = peakFrequency * VEL_SCALE;
-
-      // Signal data ready
-      xSemaphoreGive(fftDataReady);
     }
-    vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
 
@@ -557,25 +626,27 @@ public:
 };
 
 void onStatus(AsyncWebServerRequest* req) {
-  String json = "{";
-  json += "\"distance_mm\":" + String(currentDistance, 2) + ",";
-  json += "\"level_mm\":" + String(currentLevel, 1) + ",";
-  json += "\"sensor_height_mm\":" + String(sensorHeightMm, 0) + ",";
-  json += "\"velocity_ms\":" + String(currentVelocity, 3) + ",";
-  json += "\"peak_freq_hz\":" + String(peakFrequency, 1) + ",";
-  json += "\"peak_mag_db\":" + String(peakMagnitude, 1) + ",";
-  json += "\"discharge_m3s\":" + String(currentDischarge, 4) + ",";
-  json += "\"alpha\":" + String(ALPHA_COEFF, 2) + ",";
-  json += "\"beta\":" + String(BETA_COEFF, 2) + ",";
-  json += "\"xs_loaded\":" + String(XS_COUNT > 0 ? "true" : "false") + ",";
-  json += "\"timestamp\":" + String(millis());
-  json += "}";
+  static char json[768];
+  float spectrumValidityPct = (fftTotalFrames > 0) ? (100.0f * fftValidFrames / fftTotalFrames) : 0.0f;
+  snprintf(json, sizeof(json),
+    "{\"distance_mm\":%.2f,\"level_mm\":%.1f,\"sensor_height_mm\":%.0f,"
+    "\"velocity_ms\":%.3f,\"peak_freq_hz\":%.1f,\"peak_mag_db\":%.1f,"
+    "\"discharge_m3s\":%.4f,\"alpha\":%.2f,\"beta\":%.2f,"
+    "\"battery_v\":%.2f,\"solar_v\":%.2f,\"spectrum_validity_pct\":%.1f,"
+    "\"xs_loaded\":%s,\"timestamp\":%lu}",
+    currentDistance, currentLevel, sensorHeightMm,
+    currentVelocity, peakFrequency, peakMagnitude,
+    currentDischarge, ALPHA_COEFF, BETA_COEFF,
+    batteryVoltage, solarVoltage, spectrumValidityPct,
+    XS_COUNT > 0 ? "true" : "false", millis()
+  );
   req->send(200, "application/json", json);
 }
 
 void onCalib(AsyncWebServerRequest* req) {
   if(req->method() == HTTP_GET) {
-    String json = "{\"sensor_height_mm\":" + String(sensorHeightMm, 0) + "}";
+    static char json[64];
+    snprintf(json, sizeof(json), "{\"sensor_height_mm\":%.0f}", sensorHeightMm);
     req->send(200, "application/json", json);
   } else if(req->method() == HTTP_POST) {
     if(req->hasParam("sensor_height_mm", true)) {
@@ -604,13 +675,18 @@ void onLog(AsyncWebServerRequest* req) {
   File f = SD.open(LOG_FILE, FILE_READ);
   if(!f) { req->send(500); return; }
 
-  // Read last N lines
-  String result = "";
-  String line;
+  // Read last N lines - use static buffer
+  static char result[4096];
+  char line[128];
   int count = 0;
-  while(f.available() && count < lines) {
-    line = f.readStringUntil('\n');
-    result = line + "\n" + result;
+  result[0] = '\0';
+  int total_len = 0;
+
+  while(f.available() && count < lines && total_len < (int)sizeof(result) - 128) {
+    int len = f.readBytesUntil('\n', (uint8_t*)line, sizeof(line) - 1);
+    line[len] = '\0';
+    int add_len = snprintf(result + total_len, sizeof(result) - total_len, "%s\n", line);
+    if(add_len > 0) total_len += add_len;
     count++;
   }
   f.close();
@@ -618,18 +694,36 @@ void onLog(AsyncWebServerRequest* req) {
 }
 
 void onSpectrum(AsyncWebServerRequest* req) {
-  // Return spectrum data for velocity page
-  String json = "{\"freq\":[";
+  // Return spectrum data for velocity page - use static buffer to avoid heap fragmentation
+  static char json[4096];
+  char *p = json;
+  int len = 0;
+
+  len = snprintf(p, sizeof(json), "{\"freq\":[");
+  p += len;
+
   for(int i=0;i<FFT_SIZE/2;i++) {
-    if(i) json += ",";
-    json += String(i * (float)I2S_SAMPLE_RATE / FFT_SIZE, 1);
+    if(i) {
+      *p++ = ',';
+      len++;
+    }
+    len = snprintf(p, json + sizeof(json) - p, "%.1f", i * (float)ADC_SAMPLE_RATE / FFT_SIZE);
+    p += len;
   }
-  json += "],\"mag\":[";
+
+  len = snprintf(p, json + sizeof(json) - p, "],\"mag\":[");
+  p += len;
+
   for(int i=0;i<FFT_SIZE/2;i++) {
-    if(i) json += ",";
-    json += String(fftOutput[i], 4);
+    if(i) {
+      *p++ = ',';
+      len++;
+    }
+    len = snprintf(p, json + sizeof(json) - p, "%.4f", fftOutput[i]);
+    p += len;
   }
-  json += "]}";
+
+  snprintf(p, json + sizeof(json) - p, "]}");
   req->send(200, "application/json", json);
 }
 
@@ -647,11 +741,11 @@ void initSD() {
   sdReady = true;
   Serial.println("SD Card initialized");
 
-  // Create CSV header if new file
+  // Create CSV header if new file (added battery_v, solar_v, spectrum_validity_pct)
   if(!SD.exists(LOG_FILE)) {
     File f = SD.open(LOG_FILE, FILE_WRITE);
     if(f) {
-      f.println("timestamp_ms,level_mm,velocity_ms,discharge_m3s");
+      f.println("timestamp_ms,level_mm,velocity_ms,discharge_m3s,battery_v,solar_v,spectrum_validity_pct");
       f.close();
     }
   }
@@ -659,12 +753,15 @@ void initSD() {
 
 void logToSD() {
   if(!sdReady) return;
-  if(millis() - lastLogTime < 1000) return; // Log at 1 Hz
+  if(millis() - lastLogTime < currentLogInterval) return; // Dynamic interval
   lastLogTime = millis();
 
   File f = SD.open(LOG_FILE, FILE_APPEND);
   if(f) {
-    f.printf("%lu,%.1f,%.3f,%.4f\n", millis(), currentLevel, currentVelocity, currentDischarge);
+    float spectrumValidityPct = (fftTotalFrames > 0) ? (100.0f * fftValidFrames / fftTotalFrames) : 0.0f;
+    f.printf("%lu,%.1f,%.3f,%.4f,%.2f,%.2f,%.1f\n",
+             millis(), currentLevel, currentVelocity, currentDischarge,
+             batteryVoltage, solarVoltage, spectrumValidityPct);
     f.close();
   }
 }
@@ -733,23 +830,43 @@ void setup() {
   Serial1.begin(RADAR_BAUD, SERIAL_8N1, RADAR_RX, RADAR_TX);
   xTaskCreatePinnedToCore(radarUartTask, "RadarUART", 4096, nullptr, 2, nullptr, 1);
 
-  // I2S ADC for CDM324
-  i2s_config_t i2sConfig = {
-    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX | I2S_MODE_ADC_BUILT_IN),
-    .sample_rate = I2S_SAMPLE_RATE,
-    .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
-    .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
-    .communication_format = I2S_COMM_FORMAT_STAND_I2S_MSB,
-    .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
-    .dma_buf_count = I2S_DMA_BUF_COUNT,
-    .dma_buf_len = I2S_DMA_BUF_LEN,
-    .use_apll = false,
-    .tx_desc_auto_clear = false,
-    .fixed_mclk = 0
+  // ADC Continuous Mode for CDM324 + Battery + Solar (3 channels)
+  adc_continuous_handle_cfg_t adc_handle_cfg = {
+    .max_store_buf_size = ADC_DMA_BUF_COUNT * ADC_DMA_BUF_LEN * sizeof(int16_t) * 3,
+    .conv_frame_size = ADC_DMA_BUF_LEN * sizeof(int16_t),
+    .flags = { .flush_pool = 1 }
   };
-  i2s_driver_install(I2S_NUM_0, &i2sConfig, 0, nullptr);
-  i2s_set_adc_mode(ADC_UNIT_1, CDM324_ADC_CH);
-  i2s_adc_enable(I2S_NUM_0);
+  ESP_ERROR_CHECK(adc_continuous_new_handle(&adc_handle_cfg, &adc_handle));
+
+  // 3 patterns: CDM324 (CH3), Battery (CH2=GPIO3), Solar (CH4=GPIO5)
+  adc_digi_pattern_config_t adc_patterns[3] = {
+    { .atten = ADC_ATTEN, .channel = CDM324_ADC_CH, .unit = ADC_UNIT, .bit_width = ADC_BITWIDTH_12 },  // GPIO4 = ADC1_CH3
+    { .atten = ADC_ATTEN, .channel = BATT_ADC_CH,   .unit = ADC_UNIT, .bit_width = ADC_BITWIDTH_12 },  // GPIO3 = ADC1_CH2
+    { .atten = ADC_ATTEN, .channel = SOLAR_ADC_CH,  .unit = ADC_UNIT, .bit_width = ADC_BITWIDTH_12 }   // GPIO5 = ADC1_CH4
+  };
+
+  adc_continuous_config_t adc_config = {
+    .pattern_num = 3,
+    .adc_pattern = adc_patterns,
+    .sample_freq_hz = ADC_SAMPLE_RATE,
+    .conv_mode = ADC_CONV_SINGLE_UNIT_1,
+    .format = ADC_DIGI_OUTPUT_FORMAT_TYPE1
+  };
+  ESP_ERROR_CHECK(adc_continuous_config(adc_handle, &adc_config));
+  ESP_ERROR_CHECK(adc_continuous_register_event_callbacks(adc_handle, &adc_cbs, nullptr));
+  ESP_ERROR_CHECK(adc_continuous_start(adc_handle));
+
+  // ADC Calibration (ESP-IDF 5.x API) - store globally for battery/solar reading
+  adc_cali_curve_fitting_config_t cali_config = {
+    .unit_id = ADC_UNIT_1,
+    .atten = ADC_ATTEN,
+    .bitwidth = ADC_BITWIDTH_12,
+  };
+  if (adc_cali_create_scheme_curve_fitting(&cali_config, &adc_cali_handle) == ESP_OK) {
+    Serial.println("ADC calibration enabled");
+  } else {
+    Serial.println("ADC calibration failed, using raw values");
+  }
 
   fftDataReady = xSemaphoreCreateBinary();
   xTaskCreatePinnedToCore(fftTask, "FFT", 8192, nullptr, 3, &fftTaskHandle, 1);
@@ -784,6 +901,38 @@ void setup() {
   startAP();
 }
 
+// Read battery/solar voltage from ADC (call from loop, not ISR)
+// GPIO3 = ADC1_CH2, GPIO5 = ADC1_CH4
+void readBatterySolar() {
+  if(adc_cali_handle == nullptr) return;
+
+  // Read raw ADC values using GPIO numbers for one-shot read
+  int batt_raw = analogRead(3);   // GPIO3 = ADC1_CH2
+  int solar_raw = analogRead(5);  // GPIO5 = ADC1_CH4
+
+  int batt_mv = 0, solar_mv = 0;
+  adc_cali_raw_to_voltage(adc_cali_handle, batt_raw, &batt_mv);
+  adc_cali_raw_to_voltage(adc_cali_handle, solar_raw, &solar_mv);
+
+  batteryVoltage = (batt_mv / 1000.0f) * BATT_DIVIDER_RATIO;
+  solarVoltage = (solar_mv / 1000.0f) * SOLAR_DIVIDER_RATIO;
+}
+
+// Update hybrid logging interval based on rate of change
+void updateLogInterval() {
+  uint32_t now = millis();
+  if(now - lastRateCheckMs < 1000) return;  // check once per second
+  lastRateCheckMs = now;
+
+  float levelRate = fabs(currentLevel - lastLevel);  // mm/s
+  float velRate = fabs(currentVelocity - lastVel);   // m/s
+  lastLevel = currentLevel;
+  lastVel = currentVelocity;
+
+  bool event = (levelRate > LEVEL_CHANGE_THRESHOLD_MM) || (velRate > VEL_CHANGE_THRESHOLD_MS);
+  currentLogInterval = event ? LOG_INTERVAL_FAST_MS : LOG_INTERVAL_BASE_MS;
+}
+
 void loop() {
   // Handle BLE wake -> AP start
   if(apStarting && !apActive) {
@@ -799,11 +948,28 @@ void loop() {
   // DNS Server (captive portal)
   if(apActive) dnsServer.processNextRequest();
 
+  // Read battery/solar (every loop iteration ~fast)
+  readBatterySolar();
+
+  // Update logging interval (hybrid)
+  updateLogInterval();
+
   // Compute discharge
   currentDischarge = computeDischarge();
 
-  // Log to SD
+  // Log to SD (with dynamic interval)
   logToSD();
+
+  // Memory monitor (every 30 seconds)
+  static uint32_t lastMemPrint = 0;
+  if(millis() - lastMemPrint > 30000) {
+    Serial.printf("Free heap: %d bytes (min: %d)\n", ESP.getFreeHeap(), ESP.getMinFreeHeap());
+    Serial.printf("Batt: %.2fV  Solar: %.2fV  Spectrum valid: %.1f%%  Log interval: %lums\n",
+                  batteryVoltage, solarVoltage,
+                  (fftTotalFrames > 0) ? (100.0f * fftValidFrames / fftTotalFrames) : 0.0f,
+                  currentLogInterval);
+    lastMemPrint = millis();
+  }
 
   // Update activity on web requests (handled by async server callbacks)
 

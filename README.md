@@ -14,12 +14,15 @@
 |-----------|---------------|
 | **MCU** | ESP32-S3 (Dual-core Xtensa LX7 @ 240 MHz) |
 | **Level Sensor** | HLK-LD2413 24 GHz FMCW Radar (UART, ±2 mm accuracy) |
-| **Velocity Sensor** | CDM324 24.125 GHz CW Doppler (IF → ADC1_CH3, I2S DMA) |
-| **Sampling Rate** | 16.384 kHz (256-point FFT, ~64 Hz/bin resolution) |
-| **Data Logging** | MicroSD SPI, CSV @ 1 Hz (`timestamp_ms,level_mm,velocity_ms,discharge_m3s`) |
+| **Velocity Sensor** | CDM324 24.125 GHz CW Doppler (IF → ADC1_CH3, ADC Continuous Mode) |
+| **Sampling Rate** | 16.384 kHz (128-point FFT, ~128 Hz/bin resolution) |
+| **Data Logging** | MicroSD SPI, CSV @ 1 Hz base / 5 Hz event (`timestamp_ms,level_mm,velocity_ms,discharge_m3s,battery_v,solar_v,spectrum_validity_pct`) |
 | **Network** | Open WiFi AP + mDNS (`radardaq.local`) + Captive Portal |
 | **Power Management** | BLE Auto-wake + 5-min AP inactivity timeout |
 | **Dashboard** | 4-page responsive web app (Level, Velocity, DAQ Trends, Calibration) |
+| **Spectrum Validity** | Peak magnitude > -60 dB, 10–4000 Hz (Obj 3b) |
+| **Battery/Solar Monitor** | ADC1_CH2 (GPIO3), ADC1_CH4 (GPIO5) with 100k/47k dividers (Obj 3c) |
+| **Hybrid Logging** | 1 Hz base, 5 Hz on level rate >50 mm/s or vel rate >0.15 m/s |
 
 ---
 
@@ -31,8 +34,8 @@
 ├──────────────────────────────┬──────────────────────────────┤
 │           CORE 0              │           CORE 1              │
 │  (Network Stack)              │  (Signal Processing)          │
-│  • WiFi AP / Station          │  • I2S ADC-DMA @ 16.384 kHz   │
-│  • mDNS (radardaq.local)      │  • 256-point FFT (arduinoFFT) │
+│  • WiFi AP / Station          │  • ADC Continuous @ 16.384 kHz│
+│  • mDNS (radardaq.local)      │  • 128-point FFT (arduinoFFT) │
 │  • BLE Server (Wake-on-connect)│  • HLK-LD2413 UART Parser    │
 │  • AsyncWebServer + DNSServer │  • MicroSD SPI Logging        │
 │  • Captive Portal Redirect    │  • Discharge Computation      │
@@ -64,6 +67,19 @@ A(h)      = wetted cross-sectional area from survey table
 h         = sensorHeightMm - radarDistanceMm
 ```
 
+### Spectrum Validity (Thesis Obj 3b)
+```
+Valid if: peakMagnitude > -60 dB AND 10 Hz < peakFrequency < 4000 Hz
+Reported as: spectrum_validity_pct = (validFrames / totalFrames) × 100
+```
+
+### Battery/Solar Monitoring (Thesis Obj 3c)
+```
+Voltage divider: R1=100k, R2=47k → ratio = 3.128
+Max input: 8.4V (2S LiFePO4) → 2.68V at ADC (within 3.3V range)
+GPIO3 = ADC1_CH2 (Battery), GPIO5 = ADC1_CH4 (Solar)
+```
+
 ---
 
 ## 🔌 Hardware Wiring
@@ -81,8 +97,11 @@ h         = sensorHeightMm - radarDistanceMm
 | MicroSD MOSI | GPIO 11 | SPI |
 | MicroSD SCK | GPIO 12 | SPI |
 | MicroSD MISO | GPIO 13 | SPI |
+| **Battery Monitor** | **GPIO 3 (ADC1_CH2)** | **100k/47k divider → BAT+** |
+| **Solar Monitor** | **GPIO 5 (ADC1_CH4)** | **100k/47k divider → SOLAR+** |
 
 > **Anti-alias Filter:** 4th-order Butterworth @ 1.5 kHz between CDM324 and ADC (fc = fs/2 = 8.192 kHz)
+> **Note:** GPIO1/2 are USB CDC — cannot use for ADC. Use GPIO3 & GPIO5 instead.
 
 ---
 
@@ -93,6 +112,9 @@ h         = sensorHeightMm - radarDistanceMm
 2. Mount HLK-LD2413 at known height above riverbed (measure `sensorHeightMm`)
 3. Aim CDM324 at 45° to water surface, footprint centered in flow
 4. Insert MicroSD card (FAT32, ≤32 GB)
+5. **Wire voltage dividers:**
+   - `BAT+ → 100kΩ → GPIO3 → 47kΩ → GND`
+   - `SOLAR+ → 100kΩ → GPIO5 → 47kΩ → GND`
 
 ### 2. Firmware Upload
 ```bash
@@ -100,7 +122,8 @@ h         = sensorHeightMm - radarDistanceMm
 Board: ESP32S3 Dev Module
 USB CDC On Boot: Enabled
 Partition: Huge APP (3MB No OTA/1MB SPIFFS)
-PSRAM: OPI PSRAM
+PSRAM: Disabled (Super Mini N16R0 has no PSRAM)
+Flash Size: 16MB
 ```
 
 Required libraries (Library Manager):
@@ -151,12 +174,12 @@ Click **Verify** → **Upload**
 
 **File:** `/river_log.csv` on MicroSD
 ```csv
-timestamp_ms,level_mm,velocity_ms,discharge_m3s
-1704067200123,1234.5,0.847,0.0234
-1704067201123,1234.2,0.851,0.0235
+timestamp_ms,level_mm,velocity_ms,discharge_m3s,battery_v,solar_v,spectrum_validity_pct
+1704067200123,1234.5,0.847,0.0234,7.12,0.00,98.5
+1704067201123,1234.2,0.851,0.0235,7.11,5.23,97.2
 ```
 
-- 1 Hz logging rate
+- **Hybrid interval:** 1 Hz base, 5 Hz during events (level rate >50 mm/s or velocity rate >0.15 m/s)
 - Auto-creates header on first boot
 - Download via **DAQ Trends** page or remove SD card
 
@@ -180,12 +203,13 @@ timestamp_ms,level_mm,velocity_ms,discharge_m3s
 
 ## 📚 Thesis Validation Plan (Imbang River)
 
-| Method | Standard | Samples | Purpose |
-|--------|----------|---------|---------|
-| Staff Gauge | ISO 4373:2022 | ≥30 pairs/flow class | Stage validation |
-| Float Runs | WMO 2010 | ≥60 trials | Surface velocity & β calibration |
-| Current Meter | ISO 748:2021 | ≥30 verticals | Mean velocity & α validation |
-| Cross-Section Survey | Total Station | 1 profile | A(h) lookup table |
+| Objective | Method | Standard | Samples | Status |
+|-----------|--------|----------|---------|--------|
+| **Obj 1** | Stage measurement | ISO 4373:2022 | ≥30 pairs/flow class | ✅ Implemented |
+| **Obj 2** | Surface velocity | WMO 2010 | ≥60 float runs | ✅ Implemented |
+| **Obj 3a** | Discharge computation | ISO 748:2021 | ≥30 verticals | ✅ Implemented |
+| **Obj 3b** | Spectrum validity | Custom metric | Continuous | ✅ Implemented |
+| **Obj 3c** | Battery/solar monitor | Custom | Continuous | ✅ Implemented |
 
 **Location:** Imbang River, Brgy. San Fernando, Talisay City, Negros Occidental
 
@@ -196,7 +220,7 @@ timestamp_ms,level_mm,velocity_ms,discharge_m3s
 ### Repository Structure
 ```
 radar_test/
-├── radar_test.ino      # Main firmware (811 lines)
+├── radar_test.ino      # Main firmware (~980 lines)
 ├── README.md           # This file
 └── MANUAL.md           # Instruction & Maintenance Manual
 ```
@@ -217,6 +241,17 @@ const float BETA_COEFF  = 1.00f;
 
 // Cross-section (edit for your site)
 XSPoint crossSection[] = { {0,0}, {100,500}, ... };
+
+// Spectrum validity thresholds
+const float MIN_PEAK_MAG_DB = -60.0f;
+const float MIN_PEAK_FREQ_HZ = 10.0f;
+const float MAX_PEAK_FREQ_HZ = 4000.0f;
+
+// Hybrid logging
+const uint32_t LOG_INTERVAL_BASE_MS = 1000;
+const uint32_t LOG_INTERVAL_FAST_MS  = 200;
+const float LEVEL_CHANGE_THRESHOLD_MM = 50.0;
+const float VEL_CHANGE_THRESHOLD_MS  = 0.15;
 
 // AP timeout
 const uint32_t AP_TIMEOUT_MS = 5 * 60 * 1000;

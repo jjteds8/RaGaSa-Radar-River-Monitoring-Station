@@ -1,6 +1,6 @@
 # RaGaSa Instruction & Maintenance Manual
 
-**Document Version:** 1.0  
+**Document Version:** 1.1  
 **System:** Radar-based Gauging and Surface-velocity Acquisition System  
 **Institution:** Technological University of the Philippines - Visayas  
 **River Site:** Imbang River, Brgy. San Fernando, Talisay City
@@ -57,7 +57,7 @@
 
 | Qty | Component | Part Number | Notes |
 |-----|-----------|-------------|-------|
-| 1 | ESP32-S3 Dev Module | ESP32-S3-DevKitC-1 | 16MB Flash, 8MB PSRAM |
+| 1 | ESP32-S3 Dev Module | ESP32-S3-DevKitC-1 / Super Mini | 16MB Flash, **No PSRAM** (N16R0) |
 | 1 | 24 GHz FMCW Radar | HLK-LD2413 | Water level |
 | 1 | 24.125 GHz Doppler Radar | CDM324 | Surface velocity |
 | 1 | Dual Op-Amp | MCP6022 | IF pre-amp (×10) |
@@ -65,7 +65,7 @@
 | 1 | 4th-Order Butterworth Filter | Custom PCB | 1.5 kHz fc, Sallen-Key |
 | 1 | MicroSD Module | SPI, 3.3V | ≤32 GB, FAT32 |
 | 1 | Solar Panel | 10W, 5V/2A | With MPPT charger |
-| 1 | LiFePO4 Battery | 3.2V, 6Ah | Or 12V→3.3V buck |
+| 1 | LiFePO4 Battery | 3.2V, 6Ah (2S2P = 6.4V) | With BMS |
 | 1 | IP67 Enclosure | 200×150×80 mm | Polycarbonate |
 | 1 | Mounting Bracket | 316 SS | For bridge/pole mount |
 | Misc | Cable glands, connectors, heat shrink | M12/M16 | IP68 rated |
@@ -82,13 +82,18 @@
                     ┌──────────────────┼──────────────────┐
                     │                  │                  │
               ┌─────▼─────┐      ┌─────▼─────┐      ┌─────▼─────┐
-              │  I2S ADC  │      │   SPI     │      │  UART0    │
+              │  ADC Cont │      │   SPI     │      │  UART0    │
               │  (Core 1) │      │  (Core 1) │      │  (Debug)  │
               └─────┬─────┘      └─────┬─────┘      └───────────┘
                     │                  │
               ┌─────▼─────┐      ┌─────▼─────┐
               │  CDM324   │      │  MicroSD  │
               │  Doppler  │      │  (CSV)    │
+              └───────────┘      └───────────┘
+              ┌─────▼─────┐      ┌─────▼─────┐
+              │  Battery  │      │   Solar   │
+              │  Monitor  │      │  Monitor  │
+              │  GPIO3    │      │  GPIO5    │
               └───────────┘      └───────────┘
 
 ┌─────────────────────────────────────────────────────────────┐
@@ -118,6 +123,10 @@
 4. **Test SD Card** — Check DAQ Trends page → "Download CSV Log" creates file
 
 5. **Test BLE Wake** — Disconnect WiFi, wait 6 min, reconnect via nRF Connect → AP restarts
+
+6. **Test Battery/Solar ADC** — Apply known voltage to dividers, verify dashboard readings
+
+7. **Test Spectrum Validity** — Check DAQ Trends / API for `spectrum_validity_pct`
 
 ### 3.2 Site Survey (Imbang River)
 1. **Select mounting location:**
@@ -166,17 +175,32 @@ Grounding: Enclosure → earth rod (lightning protection)
 
 #### 3.4.1 Power System
 ```
-Solar Panel (10W) → MPPT Charger → LiFePO4 (3.2V/6Ah) → 3.3V LDO → ESP32 + Sensors
-                                                        ↘ 5V Boost → (optional peripherals)
-
-Wire Gauge: 18 AWG minimum for power, 22 AWG for signals
-Fusing:     2A PTC resettable fuse on battery output
+Solar Panel (10W) → MPPT Charger (CN3975) → LiFePO4 2S2P (6.4-7.2V) w/ BMS
+                                                    ↓
+                                              LT1963 LDO / MP2307 Buck
+                                                    ↓
+                                              5V Rail → ESP32 5V pin
+                                                    ↓
+                                              Onboard AMS1117-3.3 → 3.3V Rail
+                                                    ↓
+                                              HLK-LD2413, CDM324, AFE, SD
 ```
 
-#### 3.4.2 Wiring Checklist
+#### 3.4.2 Voltage Dividers for Battery/Solar Monitoring
+```
+Battery+ (max 8.4V) → 100kΩ → GPIO3 (ADC1_CH2) → 47kΩ → GND
+Solar+   (max 8.4V) → 100kΩ → GPIO5 (ADC1_CH4) → 47kΩ → GND
+
+Divider ratio = (100+47)/47 = 3.128
+8.4V × 47/147 = 2.68V at ADC (safe for 3.3V ADC)
+```
+
+#### 3.4.3 Wiring Checklist
 - [ ] All grounds common (star point at battery negative)
 - [ ] HLK-LD2413: 3.3V, GND, GPIO6 (RX), GPIO7 (TX)
 - [ ] CDM324: 3.3V, GND, IF → AFE → GPIO4 (ADC1_CH3)
+- [ ] Battery divider: BAT+ → 100k → GPIO3 → 47k → GND
+- [ ] Solar divider: SOL+ → 100k → GPIO5 → 47k → GND
 - [ ] MicroSD: GPIO10 (CS), 11 (MOSI), 12 (SCK), 13 (MISO)
 - [ ] No floating pins — enable internal pull-ups where needed
 - [ ] Continuity test all connections before power-on
@@ -270,7 +294,7 @@ XSPoint crossSection[] = {
 3. After 5 min no WiFi clients → AP shuts down (BLE stays active)
 4. User arrives → nRF Connect → Connect BLE → AP restarts
 5. User joins WiFi → Dashboard auto-loads (captive portal)
-6. Data logs continuously to SD @ 1 Hz
+6. Data logs continuously to SD @ 1 Hz (5 Hz during events)
 7. User downloads CSV or views trends → Leaves
 8. 5 min after disconnect → AP shuts down
 ```
@@ -281,7 +305,7 @@ XSPoint crossSection[] = {
 |------|---------|-------------|
 | **Level** | Monitor water stage | Verify vs staff gauge; note anomalies |
 | **Velocity** | Check surface velocity | Watch spectrum for interference (peaks at 50/60Hz harmonics) |
-| **DAQ Trends** | Discharge trends | Download CSV for offline analysis |
+| **DAQ Trends** | Discharge trends | Download CSV for offline analysis; check spectrum validity % |
 | **Calibration** | Update sensor height | Only when physically remounted |
 
 ### 5.3 Field Visit Checklist (Weekly)
@@ -289,10 +313,12 @@ XSPoint crossSection[] = {
 - [ ] Visual: Enclosure intact, cables secure, no water ingress
 - [ ] Visual: Sensors clean (no spider webs, bird droppings, algae)
 - [ ] Visual: Solar panel clean, oriented to sun
-- [ ] Electrical: Battery voltage >3.0V (LiFePO4)
+- [ ] Electrical: Battery voltage >3.0V per cell (LiFePO4)
 - [ ] Data: Download CSV, verify no gaps >5 min
 - [ ] Level: Compare dashboard vs staff gauge (record difference)
 - [ ] Velocity: Visual flow check (debris movement matches m/s)
+- [ ] Spectrum: Check `spectrum_validity_pct` > 80% on DAQ page
+- [ ] Battery/Solar: Confirm voltages reasonable on dashboard
 - [ ] Log: Note observations in field notebook
 
 ---
@@ -312,9 +338,9 @@ XSPoint crossSection[] = {
 
 ### 6.3 CSV Format
 ```csv
-timestamp_ms,level_mm,velocity_ms,discharge_m3s
-1704067200123,1234.5,0.847,0.0234
-1704067201123,1234.2,0.851,0.0235
+timestamp_ms,level_mm,velocity_ms,discharge_m3s,battery_v,solar_v,spectrum_validity_pct
+1704067200123,1234.5,0.847,0.0234,7.12,0.00,98.5
+1704067201123,1234.2,0.851,0.0235,7.11,5.23,97.2
 ```
 
 **Columns:**
@@ -322,6 +348,9 @@ timestamp_ms,level_mm,velocity_ms,discharge_m3s
 - `level_mm`: Water level above riverbed (mm)
 - `velocity_ms`: Surface velocity (m/s)
 - `discharge_m3s`: Computed discharge (m³/s)
+- `battery_v`: Battery voltage (V) via divider on GPIO3
+- `solar_v`: Solar panel voltage (V) via divider on GPIO5
+- `spectrum_validity_pct`: % of FFT frames with valid peak (Obj 3b)
 
 ### 6.4 Post-Processing (Python Example)
 ```python
@@ -336,6 +365,9 @@ df_15m = df.resample('15min').mean()
 
 # Plot
 df_15m[['level_mm', 'velocity_ms', 'discharge_m3s']].plot(subplots=True)
+
+# Check spectrum validity
+print(f"Mean spectrum validity: {df['spectrum_validity_pct'].mean():.1f}%")
 ```
 
 ---
@@ -379,11 +411,13 @@ df_15m[['level_mm', 'velocity_ms', 'discharge_m3s']].plot(subplots=True)
 | AP won't start | BLE not connected / timeout | nRF Connect → connect, wait 10s |
 | "No data from sensor" (Serial) | HLK-LD2413 wiring | 3.3V/GND, GPIO6←OT1, GPIO7→RX, baud 115200 |
 | Level = 0 or -- | Not calibrated | Calibration page → enter sensorHeightMm |
-| Velocity = 0 | CDM324 / AFE / I2S | ADC1_CH3 (GPIO4) wiring, AFE power, I2S config |
+| Velocity = 0 | CDM324 / AFE / ADC | ADC1_CH3 (GPIO4) wiring, AFE power, ADC config |
 | Velocity noisy | EMI / grounding | Shielded cables, star ground, ferrite on USB |
 | SD write fail | Card / wiring / format | FAT32, ≤32GB, GPIO10-13, card detect |
 | mDNS not resolve | Client DNS / firewall | Try `http://192.168.4.1` directly |
 | Captive portal fail | Android/iOS detection | Manual browser to `http://radardaq.local` |
+| Battery/Solar = 0 | Divider wiring / ADC | Check GPIO3/GPIO5 voltage with multimeter |
+| Spectrum validity 0% | No flow / noise | Check CDM324 AFE gain, MIN_PEAK_MAG_DB threshold |
 
 ### 8.2 Serial Monitor Commands (Debug)
 
@@ -419,6 +453,10 @@ l <mm>   # Set sensor height manually
 - **Cause:** iOS caches BLE state
 - **Fix:** Forget device in Settings → Bluetooth, restart nRF Connect
 
+#### Battery/Solar Reading Incorrect
+- **Cause:** Wrong divider resistors, ADC calibration failed
+- **Fix:** Verify 100k/47k resistors, check Serial for "ADC calibration enabled"
+
 ---
 
 ## 9. Firmware Updates
@@ -446,6 +484,9 @@ idf.py flash monitor
 - `BETA_COEFF`, `ALPHA_COEFF` → **Yes** (compile-time constants)
 - `crossSection[]` array → **Yes**
 - `INCIDENCE_ANGLE_DEG` → **Yes** (affects VEL_SCALE)
+- `MIN_PEAK_MAG_DB`, `MIN_PEAK_FREQ_HZ`, `MAX_PEAK_FREQ_HZ` → **Yes**
+- `LOG_INTERVAL_BASE_MS`, `LOG_INTERVAL_FAST_MS` → **Yes**
+- `LEVEL_CHANGE_THRESHOLD_MM`, `VEL_CHANGE_THRESHOLD_MS` → **Yes**
 - `AP_TIMEOUT_MS` → **Yes**
 - WiFi credentials → N/A (open AP)
 
@@ -469,6 +510,7 @@ idf.py flash monitor
 | M12/M16 Cable Glands | 5 each | As needed | IP68, nylon |
 | Conformal Coat | 1 can | Annual | MG Chemicals 422C |
 | Silica Gel Packs | 10 | 6 months | Replace when saturated |
+| 100kΩ / 47kΩ Resistors | 10 each | As needed | 0.1% for voltage dividers |
 
 ---
 
@@ -494,45 +536,74 @@ Footer:  F8 F7 F6 F5 (4 bytes)
 | Supply | 3.3–5V, 30 mA |
 | Beam Width | 12° × 12° (H×V) |
 
-### A.3 I2S ADC Configuration
+### A.3 ADC Continuous Mode Configuration
 ```cpp
 Sample Rate:     16384 Hz
-Bits/Sample:     16-bit
-Channels:        Left only (ADC1_CH3 = GPIO4)
-DMA Buffers:     4 × 256 samples
-FFT Size:        256 points
-Freq Resolution: 64 Hz/bin
+Bits/Sample:     12-bit (ADC_BITWIDTH_12)
+Channels:        3 (CDM324 CH3, Battery CH2, Solar CH4)
+DMA Buffers:     2 × 128 samples × 3 ch × 2 bytes = 1536 bytes
+FFT Size:        128 points (reduced for no-PSRAM)
+Freq Resolution: 128 Hz/bin (16384/128)
 Nyquist:         8192 Hz
 Window:          Hann
 ```
 
 ### A.4 Velocity Calculation
 ```
-fc = peakBin × 64 Hz
+fc = peakBin × 128 Hz
 vs = fc × VEL_SCALE
 VEL_SCALE = c / (2 × f0 × sin45°) = 299792458 / (2 × 24.125e9 × 0.7071) = 0.00875 m/s/Hz
 ```
 
-### A.5 Memory Map (ESP32-S3)
+### A.5 Spectrum Validity (Obj 3b)
+```
+Valid if ALL of:
+  peakMagnitude > -60 dB
+  peakFrequency > 10 Hz
+  peakFrequency < 4000 Hz
+
+spectrum_validity_pct = (validFrames / totalFrames) × 100
+```
+
+### A.6 Battery/Solar Monitoring (Obj 3c)
+```
+Divider: R1=100k, R2=47k → ratio = 3.128
+ADC: ESP32-S3 ADC1, 12-bit, 11dB attenuation (0-3.3V)
+GPIO3 = ADC1_CH2 (Battery)
+GPIO5 = ADC1_CH4 (Solar)
+Calibration: ESP-IDF 5.x curve fitting scheme
+Max measured: 8.4V → 2.68V at ADC
+```
+
+### A.7 Hybrid Logging Intervals
+```
+Base interval:     1000 ms (1 Hz)
+Fast interval:     200 ms (5 Hz)
+Level threshold:   50 mm/s rate of change
+Velocity threshold: 0.15 m/s rate of change
+Check period:      1 second
+```
+
+### A.8 Memory Map (ESP32-S3 Super Mini N16R0)
 | Region | Size | Usage |
 |--------|------|-------|
-| Flash | 16 MB | Firmware (1.2 MB), Preferences, OTA (future) |
-| PSRAM | 8 MB | FFT buffers, web server, DNS cache |
-| SRAM | 512 KB | FreeRTOS tasks, ISR, stack |
+| Flash | 16 MB | Firmware (~1.2 MB), Preferences, OTA (future) |
+| PSRAM | **None** | N/A — all buffers in SRAM |
+| SRAM | 512 KB | FreeRTOS tasks, ISR, stack, FFT buffers |
 | RTC | 8 KB | Boot count, deep sleep config (future) |
 
-### A.6 Pin Assignments (ESP32-S3 DevKitC-1)
+### A.9 Pin Assignments (ESP32-S3 Super Mini / DevKitC-1)
 ```
 GPIO  0:  Boot button (strapping)
 GPIO  1:  USB-CDC TX
 GPIO  2:  USB-CDC RX
-GPIO  3:  -
-GPIO  4:  CDM324 IF → ADC1_CH3 (I2S)
-GPIO  5:  -
+GPIO  3:  Battery Monitor (ADC1_CH2) ← 100k/47k divider
+GPIO  4:  CDM324 IF → ADC1_CH3 (ADC Continuous)
+GPIO  5:  Solar Monitor (ADC1_CH4) ← 100k/47k divider
 GPIO  6:  HLK-LD2413 OT1 → UART1 RX
 GPIO  7:  HLK-LD2413 RX  → UART1 TX
-GPIO  8:  PSRAM (internal)
-GPIO  9:  PSRAM (internal)
+GPIO  8:  (Free)
+GPIO  9:  (Free)
 GPIO 10:  SD_CS
 GPIO 11:  SD_MOSI
 GPIO 12:  SD_SCK
@@ -548,6 +619,7 @@ GPIO 33-47: Free (ADC2, touch, etc.)
 | Rev | Date | Author | Changes |
 |-----|------|--------|---------|
 | 1.0 | 2025-11-28 | [Author] | Initial release |
+| 1.1 | 2025-11-29 | [Author] | Added Obj 3b/3c, hybrid logging, voltage dividers, ADC Continuous Mode |
 
 ---
 
