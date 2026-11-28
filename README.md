@@ -29,17 +29,17 @@
 ## 🏗️ Architecture
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                      ESP32-S3                                │
-├──────────────────────────────┬──────────────────────────────┤
-│           CORE 0              │           CORE 1              │
-│  (Network Stack)              │  (Signal Processing)          │
-│  • WiFi AP / Station          │  • ADC Continuous @ 16.384 kHz│
-│  • mDNS (radardaq.local)      │  • 128-point FFT (arduinoFFT) │
-│  • BLE Server (Wake-on-connect)│  • HLK-LD2413 UART Parser    │
-│  • AsyncWebServer + DNSServer │  • MicroSD SPI Logging        │
-│  • Captive Portal Redirect    │  • Discharge Computation      │
-└──────────────────────────────┴──────────────────────────────┘
+┌────────────────────────────────────────────────────────────────┐
+│                      ESP32-S3                                  │
+├──────────────────────────────┬─────────────────────────────────┤
+│           CORE 0               │            CORE 1             │
+│  (Network Stack)               │  (Signal Processing)          │
+│  • WiFi AP / Station           │  • ADC Continuous @ 16.384 kHz│
+│  • mDNS (radardaq.local)       │  • 128-point FFT (arduinoFFT) │
+│  • BLE Server (Wake-on-connect)│  • HLK-LD2413 UART Parser     │
+│  • AsyncWebServer + DNSServer  │  • MicroSD SPI Logging        │
+│  • Captive Portal Redirect     │  • Discharge Computation      │
+└────────────────────────────────┴───────────────────────────────┘
 ```
 
 ---
